@@ -1,0 +1,89 @@
+name: Publish source SBOM
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag
+        type: string
+        required: true
+      artifact:
+        description: File name of the signed release asset the SBOM is attested to (e.g. wrenidm-7.3.2.zip)
+        type: string
+        required: true
+      sbom_name:
+        description: SBOM file name without the .cdx.json suffix (e.g. wrenidm-7.3.2-sources)
+        type: string
+        required: true
+      java_version:
+        description: Build Java version
+        type: string
+        default: "21"
+      build_args:
+        description: Additional Maven build arguments
+        type: string
+        default: ""
+      signing_key_fingerprint:
+        description: Fingerprint of the PGP key the release asset is signed with
+        type: string
+        default: 55D6ADA28F5796F73ED4F8410E17DF45C081F89B
+
+permissions:
+  contents: read
+
+jobs:
+  sbom_source:
+    name: Generate and attest SBOM for release artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ inputs.tag }}
+      ARTIFACT: ${{ inputs.artifact }}
+      SBOM_NAME: ${{ inputs.sbom_name }}.cdx
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Java
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: "temurin"
+          java-version: ${{ inputs.java_version }}
+          cache: "maven"
+
+      - name: Build project
+        env:
+          BUILD_ARGS: ${{ inputs.build_args }}
+        run: mvn -B clean install -DskipTests $BUILD_ARGS
+
+      - name: Generate SBOM
+        env:
+          BUILD_ARGS: ${{ inputs.build_args }}
+        run: mvn -B $BUILD_ARGS org.cyclonedx:cyclonedx-maven-plugin:2.9.3:makeAggregateBom -DoutputName="${SBOM_NAME}" -DoutputFormat=json
+
+      - name: Download release artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${TAG}" --pattern "${ARTIFACT}" --pattern "${ARTIFACT}.asc" --dir target
+
+      - name: Verify release artifact signature
+        working-directory: target
+        env:
+          SIGNING_KEY_FINGERPRINT: ${{ inputs.signing_key_fingerprint }}
+        run: |
+          gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "${SIGNING_KEY_FINGERPRINT}"
+          gpg --batch --verify "${ARTIFACT}.asc" "${ARTIFACT}"
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/${{ env.ARTIFACT }}
+          sbom-path: target/${{ env.SBOM_NAME }}.json
+
+      - name: Upload SBOM to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${TAG}" --clobber "target/${SBOM_NAME}.json"
